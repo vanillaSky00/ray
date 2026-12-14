@@ -1,3 +1,5 @@
+from unittest import mock
+
 import pandas as pd
 import pytest
 import xgboost
@@ -125,6 +127,55 @@ def test_fit(ray_start_4_cpus):
     )
     with pytest.raises(DeprecationWarning):
         XGBoostTrainer.get_model(result.checkpoint)
+
+
+@pytest.mark.parametrize(
+    "initial_rounds,num_boost_round,frequency,expected_rounds",
+    [
+        # Fresh training. When the last periodic checkpoint lands on the
+        # final round, no extra checkpoint is saved at the end.
+        (0, 4, 2, [2, 4]),
+        (0, 3, 2, [2, 3]),
+        # Training that continues from an existing model. `epoch` restarts
+        # at 0, but the model keeps its earlier rounds.
+        (1, 2, 2, [3]),
+        (1, 3, 2, [3, 4]),
+        (2, 2, 1, [3, 4]),
+    ],
+)
+def test_report_callback_checkpoint_at_end_dedup(
+    initial_rounds, num_boost_round, frequency, expected_rounds
+):
+    """The end-of-training checkpoint is skipped only when the last periodic
+    checkpoint already holds the final model."""
+    dtrain = xgboost.DMatrix(train_df.drop(columns="target"), label=train_df["target"])
+    initial_model = (
+        xgboost.train(params, dtrain, num_boost_round=initial_rounds)
+        if initial_rounds
+        else None
+    )
+
+    checkpoint_rounds = []
+
+    def fake_report(metrics, checkpoint=None):
+        if checkpoint is not None:
+            model = RayTrainReportCallback.get_model(checkpoint)
+            checkpoint_rounds.append(model.num_boosted_rounds())
+
+    callback = RayTrainReportCallback(frequency=frequency, checkpoint_at_end=True)
+    with mock.patch("ray.train.report", side_effect=fake_report), mock.patch(
+        "ray.train.get_context"
+    ) as mock_get_context:
+        mock_get_context.return_value.get_world_rank.return_value = 0
+        xgboost.train(
+            params,
+            dtrain,
+            num_boost_round=num_boost_round,
+            xgb_model=initial_model,
+            callbacks=[callback],
+        )
+
+    assert checkpoint_rounds == expected_rounds
 
 
 # TODO: Unit test RayTrainReportCallback

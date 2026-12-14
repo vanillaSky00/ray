@@ -131,7 +131,9 @@ class RayReportCallback(TrainingCallback):
 
         report_dict = self._get_report_dict(evals_log)
         if should_checkpoint:
-            self._last_checkpoint_iteration = epoch
+            # Use the model's round count rather than `epoch`: `epoch` restarts
+            # at 0 when training continues from an existing model.
+            self._last_checkpoint_iteration = model.num_boosted_rounds() - 1
             self._save_and_report_checkpoint(report_dict, model)
 
         else:
