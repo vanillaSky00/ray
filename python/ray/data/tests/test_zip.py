@@ -6,6 +6,7 @@ import pytest
 
 import ray
 from ray.data import Schema
+from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.util import column_udf, named_values
 from ray.tests.conftest import *  # noqa
@@ -104,6 +105,27 @@ def test_zip_pandas(ray_start_regular_shared):
     assert ds.count() == 2
     result = list(ds.take())
     assert result[0] == {"col1": 1, "col2": 4, "col2_1": "a", "col4": "d"}
+
+
+@pytest.mark.parametrize(
+    "left_index,right_index",
+    [
+        pytest.param([1, 0], None, id="left_reversed"),
+        pytest.param([5, 6], None, id="left_disjoint"),
+        pytest.param([7, 7], None, id="left_duplicate"),
+        pytest.param(None, [1, 0], id="right_reversed"),
+        pytest.param(None, [7, 7], id="right_duplicate"),
+    ],
+)
+def test_zip_pandas_ignores_index(ray_start_regular_shared, left_index, right_index):
+    # Zip pairs rows by position, so the pandas index of either input must not
+    # change which rows are paired.
+    ds1 = ray.data.from_pandas(pd.DataFrame({"a": [10, 20]}, index=left_index))
+    ds2 = ray.data.from_pandas(pd.DataFrame({"b": [30, 40]}, index=right_index))
+
+    actual = ds1.zip(ds2).to_pandas()
+
+    assert rows_same(actual, pd.DataFrame({"a": [10, 20], "b": [30, 40]}))
 
 
 def test_zip_arrow(ray_start_regular_shared):

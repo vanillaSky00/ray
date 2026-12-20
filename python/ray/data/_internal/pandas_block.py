@@ -843,7 +843,10 @@ class PandasBlockAccessor(TableBlockAccessor):
 
     def _zip(self, acc: BlockAccessor) -> "pandas.DataFrame":
         r = self.to_pandas().copy(deep=False)
-        s = acc.to_pandas()
+        # Assigning a Series aligns it on index labels, but zip pairs rows by
+        # position, so give a shallow copy of the other block this block's index.
+        s = acc.to_pandas().copy(deep=False)
+        s.index = r.index
         for col_name in s.columns:
             col = s[col_name]
             column_names = list(r.columns)
