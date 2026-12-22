@@ -562,6 +562,8 @@ class Deployment:
         )
 
     def __eq__(self, other):
+        if not isinstance(other, Deployment):
+            return NotImplemented
         return all(
             [
                 self._name == other._name,

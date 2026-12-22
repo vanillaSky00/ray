@@ -278,5 +278,18 @@ class TestDeploymentOptions:
             pass
 
 
+@pytest.mark.parametrize("other", ["f", None, 42, object()])
+def test_deployment_eq_non_deployment(other):
+    """Comparing a Deployment to another type returns False instead of raising."""
+
+    @serve.deployment
+    def f():
+        pass
+
+    assert (f == other) is False
+    assert (f != other) is True
+    assert f in [other, f]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-s", __file__]))
