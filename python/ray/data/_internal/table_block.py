@@ -480,12 +480,18 @@ class TableBlockAccessor(BlockAccessor):
 
     @staticmethod
     def _combine_column(agg: "AggregateFn", accumulator_col: BlockColumn) -> AggType:
+        from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
         from ray.data.aggregate import (
             VectorizedAggregateFnV2,
             _fold_accumulator_column,
         )
 
-        if isinstance(agg, VectorizedAggregateFnV2):
+        # Accumulators Arrow can't store natively, like Python ints above
+        # 2**63 - 1, are kept as pickled objects, which Arrow kernels can't
+        # reduce, so fold those in Python.
+        if isinstance(agg, VectorizedAggregateFnV2) and not isinstance(
+            accumulator_col.type, ArrowPythonObjectType
+        ):
             return agg._combine_column(accumulator_col)
 
         return _fold_accumulator_column(agg, accumulator_col)

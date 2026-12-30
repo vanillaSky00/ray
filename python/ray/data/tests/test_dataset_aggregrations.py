@@ -244,6 +244,27 @@ def test_std_large_integers(ray_start_regular_shared_2_cpus, dtype, num_blocks):
     assert ds.groupby("k").std("A").take_all() == [{"k": 0, "std(A)": expected}]
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([3, 2**63 + 7, 2**62], id="max_and_sum_above_int64_max"),
+        pytest.param([2**63 + 7], id="min_above_int64_max"),
+    ],
+)
+@pytest.mark.parametrize("num_blocks", [1, 2])
+def test_global_min_max_sum_uint64_above_int64_max(
+    ray_start_regular_shared_2_cpus, values, num_blocks
+):
+    # A global aggregation's partial results are Python ints, and Arrow infers
+    # int64 for them, so one above 2**63 - 1 is stored as a pickled object.
+    table = pa.table({"A": pa.array(values, type=pa.uint64())})
+    ds = ray.data.from_arrow(table).repartition(num_blocks)
+
+    assert ds.min("A") == min(values)
+    assert ds.max("A") == max(values)
+    assert ds.sum("A") == sum(values)
+
+
 def test_std_integer_sum_overflow(
     ray_start_regular_shared_2_cpus, configure_shuffle_method
 ):
