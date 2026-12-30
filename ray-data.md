@@ -7,6 +7,7 @@ ruled-out false positives. Upstream links live in the daily report, not here.
 Already handled (skip): fix/issue-64574-deployment-eq-non-deployment,
 fix/issue-68385-zip-pandas-index, fix/issue-68885-xgboost-resume-checkpoint,
 fix/data-agg-uint64-above-int64-combine, fix/data-block-numpy-timedelta-coarse-units,
+fix/data-block-numpy-datetime-unit-multiple,
 issue 42491 (patch delivered 2026-12-13).
 
 ## 2026-12-30
@@ -137,7 +138,14 @@ CSV split 65 files x 3 chunk sizes, JSONL 25 files x 6 reads: all equal.
   column of timedelta64[W/D/h/m] (np.diff of datetime64[D]) became a pickled
   object column (Arrow durations have no such unit); filter fails and the
   written Parquet is refused on read. pandas batch gives duration[s].
-  Fix maps units like the existing datetime64 coercion.
+  Fix maps units like the existing datetime64 coercion; follow-up commits keep
+  empty arrays as durations (found by an independent review) and keep the
+  scale of unit multiples (timedelta64[10s]).
+- FIXED: branch fix/data-block-numpy-datetime-unit-multiple. datetime64 arrays
+  with a unit multiple of an Arrow unit (datetime64[10s]) skipped the cast in
+  _coerce_np_datetime_to_pa_timestamp_precision (unit-only compare), so values
+  were read as seconds: 2024-01-01 became 1975-05-27, silently. Plain and
+  tensor columns.
 - CONFIRMED, NOT FIXED: full_outer join with right_on (different key names)
   returns 0 rows when a reduce partition gets its right side from 2+ blocks,
   under polars 1.38-1.41 (CI pins 1.40.0); correct with 1.36/1.37 and 2.x.
@@ -162,6 +170,9 @@ CSV split 65 files x 3 chunk sizes, JSONL 25 files x 6 reads: all equal.
   ndarrays are fine after the fix. Possibly a separate, larger change.
 - V1 Delta reader returned NaN rows for a `<=` float filter in one fuzz case
   (seed 1); V1 is deprecated, not minimized.
+- Big-endian datetime64/timedelta64 1-D arrays fail with "Byte-swapped
+  arrays not supported" and fall back to pickled objects (PR 69418 covers
+  tensors only).
 - Not covered: Iceberg position-delete/deletion-vector count path (pyiceberg
   can't write merge-on-read deletes), JSON lines=True pandas per-chunk dtypes.
 
