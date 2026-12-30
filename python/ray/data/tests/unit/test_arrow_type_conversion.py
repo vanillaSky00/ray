@@ -179,6 +179,8 @@ def test_convert_datetime_array(
         ("m", 2, timedelta(minutes=2), pa.duration("s")),
         # The finest resolution Arrow supports is nanoseconds.
         ("ps", 2_000_000, timedelta(microseconds=2), pa.duration("ns")),
+        # A multiple of a unit Arrow has keeps its scale.
+        ("10s", 2, timedelta(seconds=20), pa.duration("s")),
     ],
 )
 def test_convert_timedelta_array(
