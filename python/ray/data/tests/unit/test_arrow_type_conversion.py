@@ -195,6 +195,14 @@ def test_convert_timedelta_array(
     assert converted.equals(pa.array([expected_value, None], type=expected_arrow_type))
 
 
+def test_convert_empty_timedelta_array(disable_fallback_to_object_extension):
+    ndarray = np.array([], dtype="timedelta64[ns]")
+
+    converted = convert_to_pyarrow_array(ndarray, "")
+
+    assert converted.equals(pa.array([], type=pa.duration("ns")))
+
+
 @pytest.mark.parametrize("dtype", ["int64", "float64", "datetime64[ns]"])
 def test_infer_type_does_not_leak_memory(dtype):
     # Test for https://github.com/apache/arrow/issues/45493.

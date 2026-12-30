@@ -383,8 +383,11 @@ def _convert_to_pyarrow_native_array(
                     column_values, pa_type, column_name
                 )
 
-        if isinstance(column_values, np.ndarray) and np.issubdtype(
-            column_values.dtype, np.timedelta64
+        if (
+            pa_type
+            and pa.types.is_duration(pa_type)
+            and isinstance(column_values, np.ndarray)
+            and np.issubdtype(column_values.dtype, np.timedelta64)
         ):
             column_values = _coerce_np_timedelta_to_pa_duration_precision(
                 column_values, pa_type, column_name
