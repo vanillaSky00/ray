@@ -6,6 +6,7 @@ ruled-out false positives. Upstream links live in the daily report, not here.
 
 Already handled (skip): fix/issue-64574-deployment-eq-non-deployment,
 fix/issue-68385-zip-pandas-index, fix/issue-68885-xgboost-resume-checkpoint,
+fix/data-agg-uint64-above-int64-combine, fix/data-block-numpy-timedelta-coarse-units,
 issue 42491 (patch delivered 2026-12-13).
 
 ## 2026-12-30
@@ -84,3 +85,97 @@ s,ms,ns,tz,v1.0/uint32/int8/float NaN/-0.0/±inf/bool/all-null: all equal.
 - hive string partition compared to int literal errors on both paths
   (partition values are strings): consistent, user-side typing.
 - int64 sum overflow wraps: matches numpy/pandas semantics.
+
+## 2026-12-31
+
+Upstream base: 0ecc3beeb1 (master; no python/ray/data change since 81b15752).
+Wheel: ray 2.61.0 (PyPI), pyarrow 27.0.0, pandas 3.1.2, numpy 2.6.0; linked
+python/ray/{data,tests,_common} from master. Test-only installs pinned to CI
+versions: deltalake 1.5.0, pyiceberg 0.11.0, polars 1.40.0.
+
+### Focus
+
+Day 2 of the DSv2 focus, moved to the formats that became the default most
+recently: Delta (V2 default 12-18) and Iceberg (V2 default 12-17, manifest
+min/max and snapshot count), then CSV/JSONL byte-range chunking (V1 fallback
+removed 12-10). Oracles: V2 pushdown vs identity map_batches (blocks
+pushdown), V2 vs deltalake/pyiceberg direct reads, V1 vs V2, split vs whole
+file (RAY_DATA_LINE_CHUNK_BYTES 1..400), join partition invariance
+(num_partitions=1 single block vs many blocks/partitions).
+
+### Reviewed
+
+- datasource_v2/formats/delta: delta_datasource_v2.py (open_delta_table,
+  DeltaDatasourceV2 init/columns/projection), delta_file_indexer.py (whole
+  file), delta_file_pruning.py (whole file), delta_partition_filters.py (whole
+  file), delta_scanner.py (DeltaFileReader.read/read_metadata/
+  _get_partition_values)
+- datasource_v2/formats/iceberg: iceberg_datasource_v2.py (_snapshot_row_count),
+  iceberg_scanner.py (exact_row_count, push_min_max, push_filters,
+  create_reader), iceberg_file_reader.py (read, _answer_from_bounds,
+  _min_max_nulls_from_bounds, _live_rows_from_deletes), iceberg_filter_pushdown.py
+  (whole file)
+- datasource_v2/formats/csv: csv_datasource_v2.py (_can_split_files),
+  csv_file_reader.py (whole file); common/line_chunking.py (header);
+  formats/json/json_datasource_v2.py (indexer, sample)
+- parquet_file_reader.py _iter_fragment_tables (partition/min-max branch)
+- execution/operators/join.py (_make_join_reduce_fn, _join_tables_iter)
+- tensor_extensions/arrow.py (_convert_to_pyarrow_native_array,
+  _infer_pyarrow_type fast path, timestamp coercion)
+- planner/plan_expression/expression_evaluator.py (arithmetic ops)
+
+Fuzz totals: Delta 10 cases x 4 preds (filter/count/min/max/limit/select +
+full compare with deltalake): only -0.0 vs 0.0 sign diffs; targeted Delta
+(schema evolution, 16 special partition values, time travel): all equal.
+Iceberg 16 cases + targeted (int->long/float->double promotion, rename +
+time travel, partition evolution + CoW delete, add_files): all equal.
+CSV split 65 files x 3 chunk sizes, JSONL 25 files x 6 reads: all equal.
+
+### Confirmed bugs
+
+- FIXED: branch fix/data-block-numpy-timedelta-coarse-units. A NumPy batch
+  column of timedelta64[W/D/h/m] (np.diff of datetime64[D]) became a pickled
+  object column (Arrow durations have no such unit); filter fails and the
+  written Parquet is refused on read. pandas batch gives duration[s].
+  Fix maps units like the existing datetime64 coercion.
+- CONFIRMED, NOT FIXED: full_outer join with right_on (different key names)
+  returns 0 rows when a reduce partition gets its right side from 2+ blocks,
+  under polars 1.38-1.41 (CI pins 1.40.0); correct with 1.36/1.37 and 2.x.
+  Polars' streaming merge join panics ("rk_right" not found); collect_batches
+  swallows the panic and yields no batches, and _join_tables_iter treats that
+  as an empty join. Fix needs a decision (polars floor/bump via
+  ray-dependencies, or collect() that raises, or key-rename workaround).
+
+### Collided with others
+
+- Non-ASCII operator names (filter(expr=col("s") == "é")) crash the pipeline
+  via UnicodeEncodeError in Metric.record: issue 67230 / PR 67311 (open),
+  dataset-name variant issue 68525 / PR 68589.
+
+### Unconfirmed suspicions (next run)
+
+- Arrow-block // and % with an infinite operand differ from Python/pandas
+  blocks (inf // 3 -> inf vs nan; 111 % inf -> nan vs 111.0); niche, check
+  whether maintainers care (docstring claims Python semantics).
+- Rows path: np.datetime64/np.timedelta64 scalars with coarse units in
+  from_items/map rows become pickled objects (same for datetime64); 1-D
+  ndarrays are fine after the fix. Possibly a separate, larger change.
+- V1 Delta reader returned NaN rows for a `<=` float filter in one fuzz case
+  (seed 1); V1 is deprecated, not minimized.
+- Not covered: Iceberg position-delete/deletion-vector count path (pyiceberg
+  can't write merge-on-read deletes), JSON lines=True pandas per-chunk dtypes.
+
+### Ruled out
+
+- groupby on float keys: 0.0/-0.0 and different NaN payloads form separate
+  groups across blocks; matches pyarrow group_by (Arrow semantics).
+- Delta/Parquet footer min/max returning 0.0 for -0.0: equal values.
+- uint8*uint8 / uint8-uint8 wrap in expressions: numpy/pandas do the same.
+- int64 % float32 precision on Arrow blocks: Arrow promotes to float32.
+- join key int64 vs float64 (pandas NaN-ints) SchemaError: user-side types.
+
+### Next
+
+Iceberg/Delta are solid; next high-density file: _internal/arrow_ops/
+transform_pyarrow.py (schema unification/concat: struct, list<null>, tensor,
+dictionary) and join.py null/suffix paths with the partition-invariance fuzzer.
