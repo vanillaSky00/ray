@@ -127,6 +127,8 @@ def test_arrow_native_list_conversion(input, disable_fallback_to_object_extensio
         ("ps", pa.timestamp("ns")),
         ("fs", pa.timestamp("ns")),
         ("as", pa.timestamp("ns")),
+        # A multiple of a unit Arrow has keeps its scale.
+        ("10s", pa.timestamp("s")),
     ],
 )
 def test_convert_datetime_array(

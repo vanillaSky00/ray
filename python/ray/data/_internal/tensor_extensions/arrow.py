@@ -408,7 +408,11 @@ def _coerce_np_datetime_to_pa_timestamp_precision(
 ):
     assert np.issubdtype(column_values.dtype, np.datetime64)
 
-    numpy_precision, _ = np.datetime_data(column_values.dtype)
+    numpy_unit, numpy_unit_count = np.datetime_data(column_values.dtype)
+    # A multiple of a unit, such as datetime64[10s], needs the cast too.
+    numpy_precision = (
+        numpy_unit if numpy_unit_count == 1 else f"{numpy_unit_count}{numpy_unit}"
+    )
     arrow_precision = dtype.unit
 
     if arrow_precision != numpy_precision:
