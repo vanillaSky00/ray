@@ -1,5 +1,6 @@
 import gc
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 import numpy as np
 import pyarrow as pa
@@ -166,6 +167,32 @@ def test_convert_datetime_array(
 
     assert expected.type == converted.type
     assert expected == converted
+
+
+@pytest.mark.parametrize(
+    "numpy_precision, value, expected_value, expected_arrow_type",
+    [
+        # The coarsest resolution Arrow supports is seconds.
+        ("W", 2, timedelta(weeks=2), pa.duration("s")),
+        ("D", 2, timedelta(days=2), pa.duration("s")),
+        ("h", 2, timedelta(hours=2), pa.duration("s")),
+        ("m", 2, timedelta(minutes=2), pa.duration("s")),
+        # The finest resolution Arrow supports is nanoseconds.
+        ("ps", 2_000_000, timedelta(microseconds=2), pa.duration("ns")),
+    ],
+)
+def test_convert_timedelta_array(
+    numpy_precision: str,
+    value: int,
+    expected_value: timedelta,
+    expected_arrow_type: pa.DurationType,
+    disable_fallback_to_object_extension,
+):
+    ndarray = np.array([value, "NaT"], dtype=f"timedelta64[{numpy_precision}]")
+
+    converted = convert_to_pyarrow_array(ndarray, "")
+
+    assert converted.equals(pa.array([expected_value, None], type=expected_arrow_type))
 
 
 @pytest.mark.parametrize("dtype", ["int64", "float64", "datetime64[ns]"])

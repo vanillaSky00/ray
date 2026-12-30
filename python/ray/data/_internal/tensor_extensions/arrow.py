@@ -383,6 +383,13 @@ def _convert_to_pyarrow_native_array(
                     column_values, pa_type, column_name
                 )
 
+        if isinstance(column_values, np.ndarray) and np.issubdtype(
+            column_values.dtype, np.timedelta64
+        ):
+            column_values = _coerce_np_timedelta_to_pa_duration_precision(
+                column_values, pa_type, column_name
+            )
+
         logger.log(
             logging.getLevelName("TRACE"),
             f"Inferred dtype of '{pa_type}' for column '{column_name}'",
@@ -429,6 +436,32 @@ def _coerce_np_datetime_to_pa_timestamp_precision(
     return column_values
 
 
+def _coerce_np_timedelta_to_pa_duration_precision(
+    column_values: np.ndarray, dtype: pa.DurationType, column_name: str
+) -> np.ndarray:
+    """Cast a ``timedelta64`` array to the unit of the Arrow duration ``dtype``.
+
+    Arrow durations support fewer units than NumPy, as timestamps do; see
+    ``_coerce_np_datetime_to_pa_timestamp_precision``.
+    """
+    numpy_precision, _ = np.datetime_data(column_values.dtype)
+    arrow_precision = dtype.unit
+
+    if arrow_precision != numpy_precision:
+        column_values = column_values.astype(f"timedelta64[{arrow_precision}]")
+
+        if log_once(f"column_{column_name}_duration_warning"):
+            logger.warning(
+                f"Converting a {numpy_precision!r} precision timedelta NumPy "
+                f"array to '{arrow_precision}' precision Arrow duration. This "
+                "conversion occurs because Arrow supports fewer precisions "
+                "than NumPy and might result in a loss of precision or "
+                "unrepresentable values."
+            )
+
+    return column_values
+
+
 def _infer_pyarrow_type(
     column_values: Union[List[Any], np.ndarray],
 ) -> Optional[pa.DataType]:
@@ -464,6 +497,11 @@ def _infer_pyarrow_type(
 
     if dtype_with_timestamp_type is not None:
         return dtype_with_timestamp_type
+
+    dtype_with_duration_type = _try_infer_pa_duration_type(column_values)
+
+    if dtype_with_duration_type is not None:
+        return dtype_with_duration_type
 
     # fast path for supported dtype otherwise `infer_type` need to iterate the whole array
     if (
@@ -517,6 +555,33 @@ _NUMPY_TO_ARROW_PRECISION_MAP = {
     "fs": "ns",
     "as": "ns",
 }
+
+
+# Arrow durations, like timestamps, range from seconds to nanoseconds. NumPy's
+# year and month durations have no fixed length in seconds, so they're left out.
+_NUMPY_TO_ARROW_DURATION_PRECISION_MAP = {
+    numpy_precision: arrow_precision
+    for numpy_precision, arrow_precision in _NUMPY_TO_ARROW_PRECISION_MAP.items()
+    if numpy_precision not in ("Y", "M")
+}
+
+
+def _try_infer_pa_duration_type(
+    column_values: Union[List[Any], np.ndarray],
+) -> Optional[pa.DataType]:
+    """The Arrow duration type for a ``timedelta64`` ndarray, or ``None``.
+
+    ``None`` for other values, and for year, month and generic (unitless)
+    ``timedelta64`` arrays, which have no Arrow duration unit.
+    """
+    if isinstance(column_values, np.ndarray) and np.issubdtype(
+        column_values.dtype, np.timedelta64
+    ):
+        np_precision, _ = np.datetime_data(column_values.dtype)
+        arrow_precision = _NUMPY_TO_ARROW_DURATION_PRECISION_MAP.get(np_precision)
+        if arrow_precision is not None:
+            return pa.duration(arrow_precision)
+    return None
 
 
 def _try_infer_pa_timestamp_type(
