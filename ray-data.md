@@ -8,6 +8,7 @@ Already handled (skip): fix/issue-64574-deployment-eq-non-deployment,
 fix/issue-68385-zip-pandas-index, fix/issue-68885-xgboost-resume-checkpoint,
 fix/data-agg-uint64-above-int64-combine, fix/data-block-numpy-timedelta-coarse-units,
 fix/data-block-numpy-datetime-unit-multiple,
+fix/data-topn-select-k-unsupported-key-types,
 issue 42491 (patch delivered 2026-12-13).
 
 ## 2026-12-30
@@ -190,3 +191,97 @@ CSV split 65 files x 3 chunk sizes, JSONL 25 files x 6 reads: all equal.
 Iceberg/Delta are solid; next high-density file: _internal/arrow_ops/
 transform_pyarrow.py (schema unification/concat: struct, list<null>, tensor,
 dictionary) and join.py null/suffix paths with the partition-invariance fuzzer.
+
+## 2027-01-01
+
+Upstream base: da026405f0 (master; python/ray/data changes since 0ecc3beeb1:
+sort boundary sampling, actor-only cut). Wheel: ray 2.61.0 (PyPI), pyarrow
+27.0.0, pandas 3.1.2, numpy 2.6.0; linked python/ray/{data,tests,_common}
+from master. Test-only install: polars 1.40.0 (CI pin). Extra venvs with
+pyarrow 23.0.0/24.0.0/25.0.0/26.0.1 for pure-pyarrow bisecting.
+
+### Focus
+
+transform_pyarrow.py (6-month fix count 9, 4 changes in 45 days) concat and
+schema unification: list<null>, large_list, tensor, struct-in-list; then
+join.py payload types; then the Top-N path (arrow_block.top_n, new since
+2026-11-13 and on by default), reached from an old suspicion (rows path
+np.datetime64 scalars -> pickled column -> sort().take() hung).
+
+### Reviewed
+
+- transform_pyarrow.py: _reconcile_diverging_fields, _reconcile_field,
+  unify_schemas, _concatenate_chunked_arrays, _backfill_missing_fields,
+  _align_struct_fields, _concat_cols_with_null_list, _concat_cols_with_
+  extension_tensor_types/_object_types, _concat_cols_via_concat_tables,
+  concat, _concat_mismatched_blocks, to_numpy, combine_chunked_array,
+  _try_combine_chunks_safe (hash_partition skipped: 6 open PRs on it)
+- execution/operators/join.py: _resolve_join_input_schema,
+  _conform_join_input, _make_join_reduce_fn, _join_tables_iter,
+  _resolve_deferred_column_collisions, _suffix_join_columns, _preprocess,
+  _postprocess, _should_index_side, _is_pa_join_not_supported
+- tensor_extensions/arrow.py: convert_to_pyarrow_array,
+  _convert_to_pyarrow_native_array, _infer_pyarrow_type,
+  _try_infer_pa_timestamp_type (rows path)
+- arrow_block.py: ArrowBlockAccessor.top_n; top_n_operator.py
+  _final_top_n_task/_merge_top_n_blocks; logical/rules/top_n_rewrite.py
+
+Oracles: Ray concat vs pa.concat_tables(promote_options) and vs Ray without
+the list<null> block; sort().take_all() vs sort().take(n); select_k_unstable
+vs sort_indices on pyarrow 23-27.
+
+### Confirmed bugs
+
+- FIXED: branch fix/data-topn-select-k-unsupported-key-types.
+  ds.sort(key).limit(n)/take(n) hangs forever when the key is struct, list,
+  dictionary (Arrow block), float16 or any extension type (Ray pickled
+  objects, tensors, arrow.uuid/json): pac.select_k_unstable segfaults since
+  pyarrow 25.0.0 (23/24 raised ArrowNotImplementedError, which top_n
+  catches); the worker dies and the task is retried forever. Full sort
+  returns rows (struct) or a clean error. Fix: call select_k only for key
+  types it supports, else the existing sort_and_take.
+- CONFIRMED, NOT FIXED: list<null> block + tensor block for one column
+  (map() returning [] for some rows and ndarrays for others, landing in
+  different blocks) -> repartition/iter_batches crash with AssertionError in
+  _concatenate_chunked_arrays. Needs a semantics decision ([] -> null tensor
+  vs zero-length variable-shaped tensor). PR 68760 does not cover it.
+
+### Collided with others
+
+- list<null> + list<int32> + list<int64> (promote_types=True) RuntimeError
+  "Types mismatch", and list<null> + large_list turning [] into None:
+  issue 68759 (open) / PR 68760 (same root cause in
+  _concat_cols_with_null_list; its diff also handles large_list).
+
+### Unconfirmed suspicions (next run)
+
+- Rows path: from_items/map rows with np.datetime64("2024-01-01") (unit D),
+  datetime64[M/W/h/m] or timedelta64[D/h/m] scalars become pickled objects
+  (pyarrow can't build arrays from such scalars; Ray falls back with a
+  warning), while map_batches gives timestamp[s]. Fallback is designed;
+  ask whether converting scalar lists to ndarrays is wanted.
+- pyarrow 25+ select_k_unstable segfault itself is an Arrow bug; no Arrow
+  issue found (searched once).
+- join payload types change through Polars (timestamp[s]->ms, string->
+  large_string, decimal precision, fixed_size_binary->large_binary);
+  plan-time schema agrees by construction. Not fuzzed: month_day_nano
+  interval / dictionary<int, int> payload (Polars may reject them).
+- Struct columns over 2 GiB in _try_combine_chunks_safe (struct not in the
+  int32-offset list): can't test with 7 GB RAM.
+
+### Ruled out
+
+- list<struct<a>> vs list<struct<a,b>>: unify and concat both succeed.
+- struct<list<null>> vs struct<list<int64>>: aligned correctly.
+- categorical (pandas block) sort().take(): works (pandas top_n).
+- select_k on bool: different row order only for ties (unstable by design).
+- Older issues 54434/54921 (AssertionError on repartition): operator fusion,
+  fixed in 2.48, unrelated.
+
+### Next
+
+Finish transform_pyarrow (hash_partition once the open PRs land), then
+_internal/util.py (5 fixes) and planner/plan_expression/expression_evaluator.py
+(5 fixes) with the Arrow-vs-pandas block oracle; check other pyarrow 25+
+compute kernels Ray calls with a fallback on ArrowNotImplementedError
+(gpu_shuffle hash_aggregate, dataset.py) for the same segfault pattern.
