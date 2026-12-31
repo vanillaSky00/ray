@@ -64,6 +64,33 @@ def _is_user_visible_column(name: str) -> bool:
     return name != _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 
 
+def _is_select_k_supported_type(dtype: "pyarrow.DataType") -> bool:
+    """Whether ``pyarrow.compute.select_k_unstable`` supports a sort key type.
+
+    For other key types (struct, list, dictionary, float16, extension types,
+    etc.), PyArrow 25+ crashes the process instead of raising
+    ``ArrowNotImplementedError``.
+    """
+    types = pyarrow.types
+    return (
+        types.is_null(dtype)
+        or types.is_boolean(dtype)
+        or types.is_integer(dtype)
+        or types.is_float32(dtype)
+        or types.is_float64(dtype)
+        or types.is_decimal(dtype)
+        or types.is_date(dtype)
+        or types.is_time(dtype)
+        or types.is_timestamp(dtype)
+        or types.is_duration(dtype)
+        or types.is_binary(dtype)
+        or types.is_string(dtype)
+        or types.is_large_binary(dtype)
+        or types.is_large_string(dtype)
+        or types.is_fixed_size_binary(dtype)
+    )
+
+
 # Set the max chunk size in bytes for Arrow to Batches conversion in
 # ArrowBlockAccessor.iter_rows(). Default to 4MB, to optimize for image
 # datasets in parquet format.
@@ -578,6 +605,14 @@ class ArrowBlockAccessor(TableBlockAccessor):
             import polars
 
             return polars.from_arrow(result).to_arrow()
+
+        key_columns = set(sort_key.get_columns())
+        if not all(
+            _is_select_k_supported_type(field.type)
+            for field in self._table.schema
+            if field.name in key_columns
+        ):
+            return sort_and_take()
 
         primary_column = self._table[sort_key.get_columns()[0]]
         # SelectK excludes rows whose primary key is null or NaN, while a full

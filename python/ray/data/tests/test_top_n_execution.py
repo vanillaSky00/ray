@@ -6,6 +6,7 @@ from unittest import mock
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pac
 import pytest
 
 import ray
@@ -15,8 +16,10 @@ from ray.data._internal.execution.operators.top_n_operator import (
     TopNMergeOperator,
 )
 from ray.data._internal.logical.optimizers import get_execution_plan
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext, ShuffleStrategy
+from ray.data.extensions import ArrowPythonObjectArray
 from ray.data.tests.conftest import *  # noqa: F401, F403
 from ray.exceptions import RayTaskError
 from ray.tests.conftest import *  # noqa: F401, F403
@@ -442,6 +445,67 @@ def test_top_n_shuffle_v2_mixed_direction_secondary_nulls(
         {"a": 2, "b": None},
         {"a": 1, "b": 0},
     ]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pa.array([{"a": 3}, {"a": 1}, {"a": 2}]),
+        pa.array([[3], [1], [2]]),
+        pa.array(["c", "a", "b"]).dictionary_encode(),
+        pa.array([3, 1, 2], type=pa.float16()),
+        ArrowPythonObjectArray.from_objects([3, 1, 2]),
+    ],
+    ids=["struct", "list", "dictionary", "float16", "python_object"],
+)
+def test_top_n_arrow_block_skips_select_k_for_unsupported_key_types(key):
+    # PyArrow 25+ crashes the process when `select_k_unstable` gets a sort key
+    # type that it doesn't support, instead of raising ArrowNotImplementedError.
+    # Top-N on such a key must match a full sort: same rows or same error.
+    block = pa.table({"key": key, "row_id": [0, 1, 2]})
+    accessor = BlockAccessor.for_block(block)
+    sort_key = SortKey("key")
+
+    with mock.patch(
+        "pyarrow.compute.select_k_unstable",
+        side_effect=AssertionError("select_k_unstable must not be called"),
+    ):
+        try:
+            expected = accessor.sort(sort_key).slice(0, 2)
+        except pa.ArrowException as e:
+            with pytest.raises(type(e)):
+                accessor.top_n(sort_key, 2)
+        else:
+            assert accessor.top_n(sort_key, 2).equals(expected)
+
+
+def test_top_n_arrow_block_uses_select_k_for_supported_key_types():
+    block = pa.table({"key": [3, 1, 2], "row_id": [0, 1, 2]})
+
+    with mock.patch(
+        "pyarrow.compute.select_k_unstable", wraps=pac.select_k_unstable
+    ) as select_k:
+        result = BlockAccessor.for_block(block).top_n(SortKey("key"), 2)
+
+    select_k.assert_called_once()
+    assert result.to_pydict() == {"key": [1, 2], "row_id": [1, 2]}
+
+
+def test_top_n_shuffle_v2_struct_sort_key(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+):
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    blocks = [
+        pa.table({"key": [{"a": 3}, {"a": 1}], "row_id": [0, 1]}),
+        pa.table({"key": [{"a": 4}, {"a": 2}], "row_id": [2, 3]}),
+    ]
+
+    ctx.enable_top_n_rewrite = True
+    result = ray.data.from_arrow(blocks).sort("key").limit(3).take_all()
+
+    assert [row["row_id"] for row in result] == [1, 3, 0]
 
 
 if __name__ == "__main__":
