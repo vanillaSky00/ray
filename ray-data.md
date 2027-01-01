@@ -9,6 +9,7 @@ fix/issue-68385-zip-pandas-index, fix/issue-68885-xgboost-resume-checkpoint,
 fix/data-agg-uint64-above-int64-combine, fix/data-block-numpy-timedelta-coarse-units,
 fix/data-block-numpy-datetime-unit-multiple,
 fix/data-topn-select-k-unsupported-key-types,
+fix/data-agg-distinct-null-typed-column,
 issue 42491 (patch delivered 2026-12-13).
 
 ## 2026-12-30
@@ -285,3 +286,100 @@ _internal/util.py (5 fixes) and planner/plan_expression/expression_evaluator.py
 (5 fixes) with the Arrow-vs-pandas block oracle; check other pyarrow 25+
 compute kernels Ray calls with a fallback on ArrowNotImplementedError
 (gpu_shuffle hash_aggregate, dataset.py) for the same segfault pattern.
+
+## 2027-01-02
+
+Upstream base: da026405f0 (master; unchanged since the 2027-01-01 run).
+Wheel: ray 2.61.0 (PyPI), pyarrow 27.0.0, pandas 3.1.2, numpy 2.6.0; linked
+python/ray/{data,tests,_common} from master. Test-only installs (CI pins):
+polars 1.40.0, datasketches 5.2.0. Extra venvs with pyarrow 19.0.1 and 24.0.0
+for pure-pyarrow checks.
+
+### Focus
+
+expression_evaluator.py (5 fixes in 6 months; typed arithmetic pushdown
+landed 12-03) with the Arrow-vs-pandas block oracle and the pushdown oracle;
+then yesterday's lead (pyarrow kernels that crash instead of raising) as a
+sweep of 37 kernels x 20 types, which led to the vectorized aggregation
+engine (arrow_aggregation.py, hash_aggregate_v2.py); plus a sort fuzzer over
+the three shuffle strategies (util.find_insertion_index, the 12-31 NumPy
+boundary-sampling fast path).
+
+### Reviewed
+
+- planner/plan_expression/expression_evaluator.py: _PANDAS_EXPR_OPS_MAP,
+  _recast_via_widening, _pa_add_or_concat, _pa_floor_divide, _pa_mod,
+  _pa_true_divide, _pa_is_in, NativeExpressionEvaluator visit_*,
+  eval_projection / _eval_projection_without_cse
+- expressions.py: _typed_literal, _PyArrowExpressionVisitor
+  (_visit_arithmetic, _visit_compared, visit_binary IN),
+  _PyArrowConvertibilityVisitor, _eval_kernel_type
+- _internal/util.py: find_insertion_index, find_partition_index,
+  _OrderedNullSentinel; disk_shuffle_runtime._first_keys_before
+- planner/exchange/sort_task_spec.py: sample_boundaries numeric fast path,
+  _boundary_indices
+- _internal/arrow_aggregation.py: distinct_spec, mean_spec/_finalize_mean,
+  _is_numeric/_is_groupable
+- execution/operators/hash_aggregate_v2.py: _agg_specs, _is_vectorizable,
+  _supports_types, _has_null_typed_target,
+  _make_vectorized_aggregating_transformer, _arrow_reduce, _python_aggregate
+- stats.py: summary aggregator selection
+
+Oracles: eval_expr on Arrow vs pandas blocks; pyarrow dataset filter vs
+pc on arrays (literal narrowing: consistent on pyarrow 27); Arrow engine vs
+Python engine (_aggregate_shards, 600 random cases); null-typed vs int64
+all-null column for every public aggregation; sort vs single-table Arrow
+sort (115 cases x 3 strategies, Arrow and pandas blocks).
+
+### Confirmed bugs
+
+- FIXED: branch fix/data-agg-distinct-null-typed-column. Grouped
+  CountDistinct (default ignore_nulls=True) on a partition whose column is
+  all null (Arrow type null) returns 1 instead of 0, and
+  Unique(ignore_nulls=True) segfaults the reduce worker (WorkerCrashedError
+  after retries). Also hits typed columns when one block is all null.
+  Root cause: distinct_spec.supports_type accepted null; pyarrow's
+  hash_count_distinct/hash_distinct mishandle null type with only_valid
+  (pyarrow 19.0.1, 24.0.0, 27.0.0). Fix: reject null type so the reducer uses
+  the Python engine. Ray 2.61.0 is affected too.
+- CONFIRMED, NOT FIXED: int64 column compared with (or added to) a float
+  literal raises ArrowInvalid "Integer value ... not in range" when any value
+  is above 2**53 (filter(col("id") > 0.5)); pandas blocks work. Exact mixed
+  int/float semantics need a design decision.
+
+### Collided with others
+
+- int64 // and % raise above 2**53 and return float64: PR 69554 (12-30).
+- sort on a pandas 3 "str" key with missing values (NaN pivot) crashes the
+  in-memory Shuffle V2 and pull-based sort (default disk shuffle is fine):
+  PR 69366 (12-24).
+- grouped Mean raises when an integer group sum is not exact in float64
+  (_finalize_mean checked cast): same area as PR 66780 (integer sum/mean
+  overflow); its state could not be read.
+
+### Unconfirmed suspicions (next run)
+
+- CountDistinct on floats across shards: Python engine merges sets
+  (-0.0 == 0.0) while Arrow keeps both (4 vs 5); semantic choice.
+- Python engine errors where Arrow returns values: Quantile with a null-typed
+  shard next to dictionary, ZeroPercentage on date. Edge types.
+- is_in with wrong-typed values: int is_in(["1"]) is True on Arrow (cast),
+  False on pandas; decimal is_in([2]) raises on Arrow (PR 69636 is about
+  comparisons, not is_in).
+
+### Ruled out
+
+- Arrow vs pandas differences for null bools (&, |, ~), is_null on NaN and
+  string + null: pandas representation of nulls, not Ray logic.
+- Join on a pickled-object key: pyarrow hash join segfaults, but Ray raises
+  "unjoinable types" first.
+- summary() gives a null-typed column only Count: by design
+  (_get_fallback_aggregators).
+- Kernel sweep: only select_k (fixed 01-01), hash_distinct on null (fixed
+  today) and hash join on pickled ext (guarded) crash.
+
+### Next
+
+dataset.py (12 fixes) and read_api.py (6); in arrow_aggregation, dictionary
+and float16 edge types and Python-vs-Arrow engine consistency; revisit the
+Mean-above-2**53 crash once PR 66780's state is known.
