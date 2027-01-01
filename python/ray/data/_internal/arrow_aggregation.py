@@ -493,7 +493,10 @@ def distinct_spec(kernel: str, finalize: Callable) -> ArrowAggSpec:
             (source_col, kernel, options.count_opts)
         ],
         finalize=finalize,
-        supports_type=lambda t: not pa.types.is_nested(t),
+        # A partition whose source column is all null (Arrow type null) goes to
+        # the Python engine: asked to skip nulls, Arrow's grouped
+        # ``count_distinct`` still counts them and ``distinct`` crashes.
+        supports_type=lambda t: not (pa.types.is_nested(t) or pa.types.is_null(t)),
     )
 
 

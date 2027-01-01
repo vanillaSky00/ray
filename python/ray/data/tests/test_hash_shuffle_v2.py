@@ -61,11 +61,13 @@ from ray.data.aggregate import (
     AbsMax,
     AggregateFnV2,
     AsList,
+    CountDistinct,
     Mean,
     Quantile,
     Std,
     Sum,
     TopKUnique,
+    Unique,
     ValueCounter,
 )
 from ray.data.block import BlockAccessor, BlockMetadata
@@ -2926,6 +2928,29 @@ def test_null_typed_block(modes, second, expected):
         for r in rows
     }
     assert got == expected
+
+
+@pytest.mark.parametrize("value_type", [pa.null(), pa.int64()], ids=str)
+@pytest.mark.parametrize(
+    "agg_cls,ignore_nulls,expected",
+    [
+        (CountDistinct, True, 0),
+        (CountDistinct, False, 1),
+        (Unique, True, []),
+        (Unique, False, [None]),
+    ],
+    ids=["count_distinct", "count_distinct_nulls", "unique", "unique_nulls"],
+)
+def test_null_typed_block_distinct(agg_cls, ignore_nulls, expected, value_type):
+    """CountDistinct and Unique give the same result for a column of only
+    nulls whether its Arrow type is null or int64."""
+    tables = [
+        pa.table({"k": [0, 1], "v": pa.nulls(2, value_type)}),
+        pa.table({"k": [0], "v": pa.nulls(1, value_type)}),
+    ]
+    aggs = (agg_cls("v", ignore_nulls=ignore_nulls),)
+    rows = _aggregate_shards(aggs, tables, ("always", "always")).to_pylist()
+    assert {r["k"]: r[aggs[0].name] for r in rows} == {0: expected, 1: expected}
 
 
 @pytest.mark.parametrize(
